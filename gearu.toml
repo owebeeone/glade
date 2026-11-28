@@ -12,17 +12,35 @@ github_repo = "owebeeone/glade"
 manifests = ["node/Cargo.toml", "client-rs/Cargo.toml", "wire-rs/Cargo.toml"]
 
 [release]
+# glade-node's binding_census and shipped_app_files tests read app files from
+# sibling repositories of the glade-wz workspace, and by design fail in a
+# standalone checkout such as Gearu's candidate worktree. Every other test
+# target runs. Run those two inside the workspace before a release.
 # The first runs update each lockfile for the new package versions; the exact
 # checks then require those lockfiles to be current.
 checks = [
     ["cargo", "test", "--manifest-path", "wire-rs/Cargo.toml"],
     ["cargo", "test", "--manifest-path", "client-rs/Cargo.toml"],
-    ["cargo", "test", "--manifest-path", "node/Cargo.toml"],
+    ["cargo", "test", "--manifest-path", "node/Cargo.toml", "--lib", "--bins", "--test",
+     "assembled_path", "--test", "assembly", "--test", "assembly_registration", "--test",
+     "cross_node_writes", "--test", "decode_dry_run", "--test", "durable", "--test",
+     "endpoint_id", "--test", "ic3_auth", "--test", "ic3_boundary", "--test", "ic3_disk",
+     "--test", "ic3_hello", "--test", "ic3_node_inbox", "--test", "ic3_node_start", "--test",
+     "instance_root", "--test", "journeys", "--test", "legacy_store_seal", "--test",
+     "lifecycle", "--test", "one_file_per_app", "--test", "release_order", "--test",
+     "start_refusals", "--test", "stop_signal"],
 ]
 exact_checks = [
     ["cargo", "test", "--locked", "--manifest-path", "wire-rs/Cargo.toml"],
     ["cargo", "test", "--locked", "--manifest-path", "client-rs/Cargo.toml"],
-    ["cargo", "test", "--locked", "--manifest-path", "node/Cargo.toml"],
+    ["cargo", "test", "--locked", "--manifest-path", "node/Cargo.toml", "--lib", "--bins",
+     "--test", "assembled_path", "--test", "assembly", "--test", "assembly_registration",
+     "--test", "cross_node_writes", "--test", "decode_dry_run", "--test", "durable", "--test",
+     "endpoint_id", "--test", "ic3_auth", "--test", "ic3_boundary", "--test", "ic3_disk",
+     "--test", "ic3_hello", "--test", "ic3_node_inbox", "--test", "ic3_node_start", "--test",
+     "instance_root", "--test", "journeys", "--test", "legacy_store_seal", "--test",
+     "lifecycle", "--test", "one_file_per_app", "--test", "release_order", "--test",
+     "start_refusals", "--test", "stop_signal"],
 ]
 managed_files = ["wire-rs/Cargo.lock", "client-rs/Cargo.lock", "node/Cargo.lock"]
 commit_message = "chore(release): glade {version}"
