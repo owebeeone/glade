@@ -159,7 +159,7 @@ const V1_TOKEN_CHECKS_REFUSE: bool = false;
 /// [`V1_TOKEN_CHECKS_REFUSE`] must be `false`, and once the version is past
 /// it `true` (`a_node_release_decides_the_flip`).
 #[allow(dead_code)] // read by that test only
-const V1_WARNING_RELEASE: Option<&str> = None;
+const V1_WARNING_RELEASE: Option<&str> = Some("0.0.1-alpha.1");
 /// How a `v1` zone or retention warning ends: what happens to the line once
 /// [`V1_TOKEN_CHECKS_REFUSE`] is flipped.
 const V1_REFUSED_LATER: &str = "a later node release refuses the line";
@@ -1756,11 +1756,26 @@ mod tests {
         Ok(())
     }
 
-    /// A `major.minor.patch` version as numbers, so versions order as releases.
-    fn numbered(version: &str) -> Vec<u64> {
+    /// A `major.minor.patch` version, with an optional `-LABEL.N` pre-release
+    /// such as `-alpha.1` or `-rc.2`, as a key that orders versions as releases:
+    /// by number, then a pre-release before its final version, then by label
+    /// and pre-release number. Each pre-release is a release of its own.
+    fn numbered(version: &str) -> (Vec<u64>, u8, String, u64) {
+        let (core, pre) = match version.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (version, None),
+        };
         let number = |n: &str| n.parse::<u64>().ok();
-        let numbers: Option<Vec<u64>> = version.split('.').map(number).collect();
-        numbers.unwrap_or_else(|| panic!("`{version}` is not major.minor.patch"))
+        let numbers: Option<Vec<u64>> = core.split('.').map(number).collect();
+        let numbers = numbers.unwrap_or_else(|| panic!("`{version}` is not major.minor.patch"));
+        let Some(pre) = pre else {
+            return (numbers, 1, String::new(), 0);
+        };
+        let (label, n) = pre
+            .split_once('.')
+            .and_then(|(label, n)| Some((label, number(n)?)))
+            .unwrap_or_else(|| panic!("`{version}` has no `-LABEL.N` pre-release"));
+        (numbers, 0, label.to_string(), n)
     }
 
     /// COD-P3-2's mechanical check: a version bump that has not decided the
@@ -1780,6 +1795,14 @@ mod tests {
         assert!(flip_decided("0.0.0", None, true).is_err());
         assert!(flip_decided("0.1.0", Some("0.1.0"), true).is_err());
         assert_eq!(flip_decided("0.2.0", Some("0.1.0"), true), Ok(()));
+        // Each pre-release is a release: the one after the warnings' release
+        // refuses, and a final version is past its own pre-releases.
+        assert_eq!(flip_decided("0.0.1-alpha.1", Some("0.0.1-alpha.1"), false), Ok(()));
+        assert!(flip_decided("0.0.1-alpha.2", Some("0.0.1-alpha.1"), false).is_err());
+        assert_eq!(flip_decided("0.0.1-alpha.2", Some("0.0.1-alpha.1"), true), Ok(()));
+        assert_eq!(flip_decided("0.0.1-rc.1", Some("0.0.1-alpha.1"), true), Ok(()));
+        assert_eq!(flip_decided("0.0.1", Some("0.0.1-rc.1"), true), Ok(()));
+        assert!(flip_decided("0.0.1-alpha.1", Some("0.0.1-rc.1"), true).is_err());
         let version = env!("CARGO_PKG_VERSION");
         let this_build = flip_decided(version, V1_WARNING_RELEASE, V1_TOKEN_CHECKS_REFUSE);
         assert_eq!(this_build, Ok(()));
