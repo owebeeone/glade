@@ -200,3 +200,134 @@ fn a_lease_in_range_is_taken_and_said_after_the_node_line() {
     assert_eq!(next, said, "the line after `node`: {lines:?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn local_channel_refusals_happen_before_instance_boot() {
+    let cases: &[(&[&str], &str)] = &[
+        (&["--local-channel", "missing-surface"], "SHARE/SURFACE"),
+        (&["--local-channel"], "SHARE/SURFACE"),
+        (
+            &[
+                "--local-channel",
+                "ws-x/x.channel",
+                "--local-channel",
+                "ws-x/x.other",
+            ],
+            "only one",
+        ),
+        (
+            &["--profile", "peer", "--local-channel", "ws-x/x.channel"],
+            "booted local profile",
+        ),
+        (
+            &["--local-channel", "ws-missing/x.channel"],
+            "declared workspace",
+        ),
+        (
+            &[
+                "--independent-config",
+                "/not-provisioned",
+                "--local-channel",
+                "ws-x/x.channel",
+            ],
+            "booted local profile",
+        ),
+        (
+            &["--local-channel", "ws-x/x.channel"],
+            "requires exactly one --local-channel-provider-key-file",
+        ),
+        (
+            &[
+                "--local-channel",
+                "ws-x/x.channel",
+                "--local-channel-provider-key-file",
+                "unused1",
+                "--local-channel-provider-key-file",
+                "unused2",
+            ],
+            "requires exactly one --local-channel-provider-key-file",
+        ),
+        (
+            &["--local-channel-provider-key-file", "unused"],
+            "is required with --local-channel-provider-key-file",
+        ),
+        (
+            &[
+                "--local-channel",
+                "ws-x/x.channel",
+                "--peer",
+                "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+            ],
+            "requires loopback networking without peers or relays",
+        ),
+    ];
+    for (flags, expected) in cases {
+        let dir = scratch("local-channel-refused");
+        let app = app_file(&dir, "x.glade", "glade-app v1\napp x\nworkspace ws-x X\n");
+        let stderr = refused_start(&dir, &[&app], flags);
+        assert!(
+            stderr.contains("--local-channel") && stderr.contains(expected),
+            "{stderr}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn local_channel_provider_key_is_checked_before_boot() {
+    let dir = scratch("local-channel-key-refused");
+    let app = app_file(&dir, "x.glade", "glade-app v1\napp x\nworkspace ws-x X\n");
+    let key = dir.join("provider.key");
+    std::fs::write(&key, [1; 33]).unwrap();
+    let stderr = refused_start(
+        &dir,
+        &[&app],
+        &[
+            "--local-channel",
+            "ws-x/x.channel",
+            "--local-channel-provider-key-file",
+            key.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        stderr.contains("provider key file must contain exactly 32 bytes"),
+        "{stderr}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn local_channel_boots_a_declared_workspace_with_its_provider_key() {
+    let dir = scratch("local-channel-mounted");
+    let app = app_file(&dir, "x.glade", "glade-app v1\napp x\nworkspace ws-x X\n");
+    let key = dir.join("provider.key");
+    std::fs::write(&key, [1; 32]).unwrap();
+    let spawned = Command::new(env!("CARGO_BIN_EXE_glade-node"))
+        .args(["--profile", "local", "--name", "t", "--app"])
+        .arg(app)
+        .args([
+            "--local-channel",
+            "ws-x/x.channel",
+            "--local-channel-provider-key-file",
+        ])
+        .arg(key)
+        .current_dir(&dir)
+        .env("GLADE_HOME", dir.join("glade-home"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn glade-node");
+    let lines = started(Spawned(spawned));
+    assert!(
+        lines
+            .last()
+            .is_some_and(|line| line.starts_with("listening ")),
+        "the mounted node did not start: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line == "workspace ws-x serving"),
+        "the node did not serve its declared workspace: {lines:?}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

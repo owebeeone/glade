@@ -13,13 +13,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, Notify};
 
-use glade_wire::generated::{ErrorCode, Ops, Welcome};
+use glade_wire::generated::{ErrorCode, ExchangeRes, Ops, Welcome};
 
 use glade_grant_api::{GrantPort, Holder};
 
 use crate::accept::{accept_ops, heads_of, SharedHeads, Source};
+use crate::channel::{LocalChannels, Mount};
 use crate::echo::Echo;
 use crate::envelope;
 use crate::exchange::Pending;
@@ -57,6 +58,9 @@ pub(crate) struct Shared {
     /// provider's `ExchangeRes` routes back 1:1 to its caller (never folded,
     /// never fanned; F16, `exchange.rs`).
     pub(crate) pending: Mutex<Pending>,
+    /// The opt-in route and its live-only attachment state.
+    pub(crate) local_channel: OnceLock<Mount>,
+    channels: Mutex<LocalChannels>,
     /// The adopted directory-write authority (`claims.rs`), set once by
     /// `adopt_boot`. `None` = a store-only node: it serves and replicates but
     /// never mints directory records of its own.
@@ -100,6 +104,8 @@ impl Server {
                 mesh: OnceLock::new(),
                 providers: Mutex::new(BTreeMap::new()),
                 pending: Mutex::new(Pending::default()),
+                local_channel: OnceLock::new(),
+                channels: Mutex::new(LocalChannels::default()),
                 dir: OnceLock::new(),
                 principals: Mutex::new(BTreeMap::new()),
                 policy: PolicyView::unavailable(),
@@ -108,6 +114,36 @@ impl Server {
                 tasks: Tasks::unowned(),
             }),
         })
+    }
+
+    /// Mount one local channel route before accepting WebSocket clients.
+    /// The capability is scoped to attaching at this route.
+    pub fn enable_local_channel(
+        &self,
+        share: String,
+        surface: String,
+        provider_key: [u8; 32],
+    ) -> std::io::Result<()> {
+        let mount = Mount::new(share, surface, provider_key)?;
+        let store = self
+            .shared
+            .store
+            .try_lock()
+            .map_err(|_| std::io::Error::other("configure the local channel before serving"))?;
+        if store
+            .zones()
+            .iter()
+            .any(|(share, surface, _)| mount.matches(share, surface))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the local channel route already has stored operations",
+            ));
+        }
+        self.shared
+            .local_channel
+            .set(mount)
+            .map_err(|_| std::io::Error::other("a local channel is already configured"))
     }
 
     /// Hand every task this node spawns from here on to `owners` (plan Step
@@ -271,13 +307,33 @@ async fn handle(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> {
     let sid = shared.next.fetch_add(1, Ordering::SeqCst);
     let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
     shared.out.lock().await.insert(sid, tx);
+    let mount = shared.local_channel.get();
+    let (local_tx, mut local_rx) = mpsc::channel::<Frame>(crate::channel::QUEUE_DEPTH);
+    let stop = Arc::new(Notify::new());
+    if mount.is_some() {
+        shared
+            .channels
+            .lock()
+            .await
+            .register(sid, local_tx, stop.clone());
+    }
 
     // writer task: drain this session's outbound onto the socket.
+    let writer_stop = stop.clone();
+    let local_enabled = mount.is_some();
     let wtask = shared.tasks.spawn(Site::ClientWriter, async move {
-        while let Some(bytes) = rx.recv().await {
+        loop {
+            let next = tokio::select! {
+                regular = rx.recv() => regular,
+                channel = local_rx.recv(), if local_enabled => channel.map(|frame| frame.to_bytes()),
+            };
+            let Some(bytes) = next else { break; };
             if writer.send_binary(&bytes).await.is_err() {
                 break;
             }
+        }
+        if local_enabled {
+            writer_stop.notify_one();
         }
     });
 
@@ -288,7 +344,11 @@ async fn handle(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> {
     let client_heads = SharedHeads::default();
 
     loop {
-        let bytes = match reader.read().await {
+        let read = tokio::select! {
+            read = reader.read() => read,
+            _ = stop.notified(), if local_enabled => break,
+        };
+        let bytes = match read {
             Ok(Msg::Binary(b)) => b,
             _ => break, // close or error
         };
@@ -297,20 +357,56 @@ async fn handle(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> {
             Err(_) => continue,
         };
 
-        // directed channel frames -> echo provider (not replicated). Exchange
-        // frames route through `exchange.rs` (declared surfaces reach the
-        // authority; undeclared ids keep this same echo, inside handle_request).
         if matches!(
             frame,
             Frame::ChannelOpen(_) | Frame::ChannelData(_) | Frame::ChannelClose(_)
         ) {
-            for out in echo.handle(&frame) {
-                send(&shared, sid, &out).await;
+            let legacy = if let Some(mount) = mount {
+                let mut channels = shared.channels.lock().await;
+                match frame {
+                    Frame::ChannelOpen(open) if mount.matches(&open.share, &open.glade_id) => {
+                        let alias_was_echo = echo.remove(&open.channel);
+                        channels.open(mount, sid, open, alias_was_echo);
+                        None
+                    }
+                    Frame::ChannelOpen(open) if channels.contains(sid, &open.channel) => None,
+                    Frame::ChannelData(data) if channels.contains(sid, &data.channel) => {
+                        channels.data(sid, data);
+                        None
+                    }
+                    Frame::ChannelClose(close) if channels.contains(sid, &close.channel) => {
+                        channels.close(sid, close.channel, close.reason);
+                        None
+                    }
+                    other => Some(other),
+                }
+            } else {
+                Some(frame)
+            };
+            if let Some(frame) = legacy {
+                for out in echo.handle(&frame) {
+                    send(&shared, sid, &out).await;
+                }
             }
             continue;
         }
 
         match frame {
+            Frame::ExchangeReq(req)
+                if mount.is_some_and(|m| m.matches(&req.share, &req.glade_id)) =>
+            {
+                send(
+                    &shared,
+                    sid,
+                    &Frame::ExchangeRes(ExchangeRes {
+                        corr: req.corr,
+                        ok: false,
+                        payload: None,
+                        error: Some("use a live channel for this surface".into()),
+                    }),
+                )
+                .await;
+            }
             Frame::ExchangeReq(req) => {
                 crate::exchange::handle_request(&shared, sid, req, &mut echo).await;
             }
@@ -347,6 +443,10 @@ async fn handle(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> {
                 send(&shared, sid, &Frame::Welcome(Welcome { session: h.session, protocol: 1, heads: vec![] })).await;
             }
             Frame::Subscribe(s) => {
+                if let Some(mount) = mount.filter(|m| m.matches(&s.share, &s.glade_id)) {
+                    shared.channels.lock().await.attach(mount, sid, s);
+                    continue;
+                }
                 // A subscription is to one zone-surface (share, glade_id, key);
                 // absent key = the commons zone. The C2 routing decision picks
                 // where it is served (mesh-less nodes are always Local — the
@@ -433,6 +533,9 @@ async fn handle(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> {
     }
 
     shared.out.lock().await.remove(&sid);
+    if local_enabled {
+        shared.channels.lock().await.ended(sid);
+    }
     shared.router.lock().await.unsubscribe_all(sid);
     // a departing authority provider releases its exchange surfaces.
     shared.providers.lock().await.retain(|_, v| *v != sid);
@@ -549,7 +652,8 @@ mod tests {
     use crate::sysdata::CapabilityGrant;
     use glade_wire::cbor;
     use glade_wire::generated::{
-        Error, ExchangeReq, Head, Heads, Hello, Op, Ops, Shape, StreamHeads, Subscribe,
+        ChannelClose, ChannelData, ChannelOpen, Error, ExchangeReq, Head, Heads, Hello, Op, Ops,
+        Shape, StreamHeads, Subscribe,
     };
 
     fn op(origin: &str, seq: i64, payload: &[u8]) -> Op {
@@ -682,6 +786,145 @@ mod tests {
             }
             other => panic!("client 1 expected ExchangeRes, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn local_channel_routes_without_storing_payloads() {
+        let dir = std::env::temp_dir().join(format!("glade-local-channel-{}", std::process::id()));
+        let server = Server::open(&dir).unwrap();
+        let provider_key = [42; 32];
+        server
+            .enable_local_channel("sh".into(), "g".into(), provider_key)
+            .unwrap();
+        let shared = server.shared.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let node = tokio::spawn(server.run(listener));
+        let open = Frame::ChannelOpen(ChannelOpen {
+            share: "sh".into(),
+            glade_id: "g".into(),
+            channel: "caller".into(),
+            key: None,
+        });
+        let (mut first, first_writer) = ws::connect("127.0.0.1", port).await.unwrap();
+        first_writer.send_binary(&open.to_bytes()).await.unwrap();
+        assert!(matches!(
+            next(&mut first, "no provider").await,
+            Frame::ChannelClose(close) if close.channel == "caller"
+        ));
+        let append = ops_frame(op("caller", 0, b"should not be stored"));
+        first_writer.send_binary(&append).await.unwrap();
+        assert!(matches!(
+            next(&mut first, "refused append to transient surface").await,
+            Frame::Error(error) if error.code == ErrorCode::Protocol
+        ));
+
+        let attach = |key| {
+            Frame::Subscribe(Subscribe {
+                share: "sh".into(),
+                glade_id: "g".into(),
+                key: Some(key),
+                from: None,
+            })
+            .to_bytes()
+        };
+        first_writer
+            .send_binary(&attach(vec![7; 32]))
+            .await
+            .unwrap();
+        assert!(matches!(
+            next(&mut first, "wrong capability heads").await,
+            Frame::Heads(heads) if heads.streams.is_empty()
+        ));
+        assert!(matches!(
+            next(&mut first, "wrong capability status").await,
+            Frame::Error(error) if error.code == ErrorCode::Unauthorized
+        ));
+        let (mut authority, authority_writer) = ws::connect("127.0.0.1", port).await.unwrap();
+        let attach = attach(provider_key.to_vec());
+        authority_writer.send_binary(&attach).await.unwrap();
+        assert!(matches!(
+            next(&mut authority, "provider attach").await,
+            Frame::Heads(heads) if heads.streams.len() == 1
+                                  && heads.streams[0].key == provider_key
+                                  && heads.streams[0].heads.is_empty()
+        ));
+        let (mut second, second_writer) = ws::connect("127.0.0.1", port).await.unwrap();
+        second_writer.send_binary(&attach).await.unwrap();
+        assert!(matches!(
+            next(&mut second, "refused provider heads").await,
+            Frame::Heads(heads) if heads.streams.is_empty()
+        ));
+        assert!(matches!(
+            next(&mut second, "refused provider status").await,
+            Frame::Error(error) if error.code == ErrorCode::Unauthorized
+        ));
+        let mut routes = Vec::new();
+        for writer in [&first_writer, &second_writer] {
+            writer.send_binary(&open.to_bytes()).await.unwrap();
+            let Frame::ChannelOpen(opened) = next(&mut authority, "forwarded open").await else {
+                panic!("supplier must receive an open");
+            };
+            assert_ne!(opened.channel, "caller");
+            routes.push(opened.channel);
+        }
+        assert_ne!(routes[0], routes[1]);
+
+        // Knowing the provider's alias confers no right to send on it.
+        let forged = Frame::ChannelData(ChannelData {
+            channel: routes[0].clone(),
+            data: b"foreign".to_vec(),
+        });
+        second_writer.send_binary(&forged.to_bytes()).await.unwrap();
+        let request = Frame::ChannelData(ChannelData {
+            channel: "caller".into(),
+            data: b"local-synthetic-content".to_vec(),
+        });
+        first_writer.send_binary(&request.to_bytes()).await.unwrap();
+        assert!(matches!(
+            next(&mut authority, "first forwarded data").await,
+            Frame::ChannelData(data)
+                if data.channel == routes[0] && data.data == b"local-synthetic-content"
+        ));
+        let data = vec![0xa5; (1 << 20) + 65];
+        let reply = Frame::ChannelData(ChannelData {
+            channel: routes[1].clone(),
+            data: data.clone(),
+        });
+        authority_writer
+            .send_binary(&reply.to_bytes())
+            .await
+            .unwrap();
+        assert!(matches!(
+            next(&mut second, "second reply").await,
+            Frame::ChannelData(reply) if reply.channel == "caller" && reply.data == data
+        ));
+        drop((first, first_writer));
+        assert!(matches!(
+            next(&mut authority, "first caller disconnected").await,
+            Frame::ChannelClose(close) if close.channel == routes[0]
+        ));
+        authority_writer
+            .send_binary(
+                &Frame::ChannelClose(ChannelClose {
+                    channel: routes[1].clone(),
+                    reason: Some("done".into()),
+                })
+                .to_bytes(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            next(&mut second, "provider closed second channel").await,
+            Frame::ChannelClose(close)
+                if close.channel == "caller" && close.reason.as_deref() == Some("done")
+        ));
+        assert!(shared.store.lock().await.zones().is_empty());
+        drop((authority, authority_writer, second, second_writer, shared));
+        node.abort();
+        let _ = node.await;
+        assert!(Store::open(&dir).unwrap().zones().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Privacy by keying, end-to-end: a private-zone op (key `self:p`) is fanned

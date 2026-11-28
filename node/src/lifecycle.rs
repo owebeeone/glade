@@ -139,10 +139,11 @@ impl NodeStart {
     /// in the environment. So is one whose `--name` is not an instance name
     /// (F9, `sysdir::named_instance`), before anything is written.
     pub fn from_settings(
-        settings: Settings,
+        mut settings: Settings,
         decls: Vec<AppDecl>,
         console: Arc<dyn Console>,
     ) -> io::Result<NodeStart> {
+        settings.prepare_local_channel(&decls)?;
         if let Some(path) = &settings.independent_config {
             if settings.booted()
                 || settings.operator.is_some()
@@ -366,6 +367,9 @@ impl Storage {
             }
         };
         let server = Server::open(&dir)?;
+        if let Some((share, surface, key)) = start.settings.local_channel_mount() {
+            server.enable_local_channel(share.to_owned(), surface.to_owned(), key)?;
+        }
         if let Some(aside) = server.set_aside().await {
             start.console.out(&aside);
         }

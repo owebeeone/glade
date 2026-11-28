@@ -21,6 +21,10 @@ impl Echo {
         Self::default()
     }
 
+    pub(crate) fn remove(&mut self, alias: &str) -> bool {
+        self.open.remove(alias)
+    }
+
     /// Handle one inbound frame; return frames to send back to the peer.
     pub fn handle(&mut self, frame: &Frame) -> Vec<Frame> {
         match frame {

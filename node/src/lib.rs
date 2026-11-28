@@ -10,6 +10,7 @@ mod accept;
 pub mod appdecl;
 pub mod assembly;
 pub mod chain;
+mod channel;
 pub mod checkpoint;
 pub mod claims;
 pub mod conversation;

@@ -5,7 +5,18 @@
 //! loop's task.
 
 use glade_wire::cbor::{self, DecodeError};
-use glade_wire::generated::{Error, ExchangeReq, ExchangeRes, FrameType, Heads, Op, Ops, Welcome};
+use glade_wire::generated::{
+    ChannelClose, ChannelData, ChannelOpen, Error, ExchangeReq, ExchangeRes, FrameType, Heads, Op,
+    Ops, Welcome,
+};
+
+/// One frame delivered to the owner of a connection's transient channels.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChannelEvent {
+    Open(ChannelOpen),
+    Data(ChannelData),
+    Close(ChannelClose),
+}
 
 /// One frame a client takes, typed.
 #[derive(Clone, Debug, PartialEq)]
@@ -16,8 +27,8 @@ pub(crate) enum Inbound {
     Welcome(Welcome),
     ExchangeReq(ExchangeReq),
     ExchangeRes(ExchangeRes),
-    /// A frame no client takes: a channel's (echo and channels are P3), or
-    /// one only a node takes.
+    Channel(ChannelEvent),
+    /// A frame only a node takes.
     Ignored,
 }
 
@@ -39,6 +50,15 @@ impl Inbound {
             FrameType::Welcome => Inbound::Welcome(Welcome::from_cbor(&c)?),
             FrameType::ExchangeReq => Inbound::ExchangeReq(ExchangeReq::from_cbor(&c)?),
             FrameType::ExchangeRes => Inbound::ExchangeRes(ExchangeRes::from_cbor(&c)?),
+            FrameType::ChannelOpen => {
+                Inbound::Channel(ChannelEvent::Open(ChannelOpen::from_cbor(&c)?))
+            }
+            FrameType::ChannelData => {
+                Inbound::Channel(ChannelEvent::Data(ChannelData::from_cbor(&c)?))
+            }
+            FrameType::ChannelClose => {
+                Inbound::Channel(ChannelEvent::Close(ChannelClose::from_cbor(&c)?))
+            }
             _ => Inbound::Ignored,
         })
     }
@@ -49,7 +69,7 @@ impl Inbound {
 mod tests {
     use super::*;
     use glade_wire::cbor::Cbor;
-    use glade_wire::generated::{ChannelData, ErrorCode, Head, Hello, Shape, StreamHeads};
+    use glade_wire::generated::{ErrorCode, Head, Hello, Shape, StreamHeads};
 
     fn framed(ty: FrameType, body: &Cbor) -> Vec<u8> {
         [&[ty.wire() as u8][..], &cbor::encode(body)].concat()
@@ -67,8 +87,8 @@ mod tests {
         message
     }
 
-    /// CD-G4: each frame a client takes decodes whole into its arm; a frame
-    /// no client takes (a channel's, a node's) is `Ignored`, as before.
+    /// CD-G4: each frame a client takes decodes whole into its arm. A frame
+    /// only the node takes is `Ignored`.
     #[test]
     fn each_frame_a_client_takes_decodes_into_its_arm() {
         let op = Op {
@@ -144,8 +164,16 @@ mod tests {
                 Inbound::ExchangeRes(res),
             ),
             (
+                framed(FrameType::ChannelOpen, &ChannelOpen::default().to_cbor()),
+                Inbound::Channel(ChannelEvent::Open(ChannelOpen::default())),
+            ),
+            (
                 framed(FrameType::ChannelData, &ChannelData::default().to_cbor()),
-                Inbound::Ignored,
+                Inbound::Channel(ChannelEvent::Data(ChannelData::default())),
+            ),
+            (
+                framed(FrameType::ChannelClose, &ChannelClose::default().to_cbor()),
+                Inbound::Channel(ChannelEvent::Close(ChannelClose::default())),
             ),
             (
                 framed(FrameType::Hello, &Hello::default().to_cbor()),
@@ -207,6 +235,10 @@ mod tests {
             (
                 vec![FrameType::ChannelData.wire() as u8, 0x18, 0x01],
                 DecodeError::NonCanonicalInt(1),
+            ),
+            (
+                framed(FrameType::ChannelData, &Cbor::Map(vec![])),
+                DecodeError::MissingKey(1),
             ),
         ];
         for (bytes, why) in refused {

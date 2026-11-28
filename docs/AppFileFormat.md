@@ -181,6 +181,26 @@ a request is routed by its share and the exchange's glade id alone, and the
 provider that answers is whichever one attached to the exchange there, under
 any name. `<name>` is not a principal and not a share, so no grant names it.
 
+### Local transient channels
+
+A node can mount one transient channel surface on an app workspace at
+startup with `--local-channel SHARE/SURFACE` and
+`--local-channel-provider-key-file PATH`. Use the local loopback profile
+without peers or relays. The app MUST declare the workspace named by
+`SHARE`. The channel mount uses startup configuration.
+
+The provider sends `Subscribe` for that share and surface with the exact
+32-byte attachment capability from the key file in `key`. The node MUST
+refuse an incorrect capability and a second provider that tries to replace
+an active attachment. A caller sends `ChannelOpen` for that share and
+surface with an absent key. Each accepted channel binds the caller to that
+provider until close. A caller or provider disconnect ends its channels.
+
+`ChannelData` is delivered only to the other endpoint and MUST NOT enter the
+operation store or replication path. A channel has no replay after close or
+restart. Providers SHOULD authenticate the caller at the application
+boundary before receiving or returning protected content.
+
 ### `seed`: a starting grant
 
 `seed <principal> <share> <verb[,verb...]>` grants `<principal>` the listed

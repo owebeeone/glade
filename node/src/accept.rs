@@ -102,6 +102,19 @@ pub(crate) async fn accept_ops(
             send(shared, origin, &stream_refused(&op)).await;
             continue;
         }
+        if shared
+            .local_channel
+            .get()
+            .is_some_and(|mount| mount.matches(&op.share, &op.glade_id))
+        {
+            let refused = op_status(
+                &op,
+                ErrorCode::Protocol,
+                "local channel has no op path".into(),
+            );
+            send(shared, origin, &refused).await;
+            continue;
+        }
         // X4.1 (question 6): the writer's grant, before X3.1's path.
         if let Err(why) = write_granted(shared, origin, source, &op.share).await {
             let refused = op_status(&op, ErrorCode::Unauthorized, why);

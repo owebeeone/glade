@@ -187,7 +187,7 @@ mod participants;
 mod ports;
 mod providers;
 
-pub use config::{ConfigPort, Settings};
+pub use config::{ConfigPort, LocalChannelOptions, Settings};
 pub use participants::{
     Admission, Decision, Directory, DirectoryFacade, GrantAdmission, RoleSessions, Sessions,
 };

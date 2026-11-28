@@ -1,7 +1,12 @@
+use std::fmt;
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::PathBuf;
 
+use crate::appdecl::AppDecl;
 use crate::claims::Leases;
-use crate::netconf::Network;
+use crate::netconf::{Network, Relays};
+use crate::registry::HOME;
 use crate::sysdir::Profile;
 
 // ---- configuration --------------------------------------------------------
@@ -48,6 +53,7 @@ pub struct Settings {
     /// Explicit disposable IC3 qualification provisioning. Absent retains the
     /// legacy store path; this does not activate an existing resource or store.
     pub independent_config: Option<String>,
+    pub local_channel: LocalChannelOptions,
     /// The node's network: the `--config` file's, then the `--peer` flags'
     /// (`netconf::load`), which the composition root loads before it builds
     /// `NodeStart`. With no file, `127.0.0.1:0` alone, relays off.
@@ -75,6 +81,16 @@ impl Settings {
                 "--recovery-out" => settings.recovery_out = args.next(),
                 "--peer" => settings.peers.extend(args.next()),
                 "--config" => settings.config = args.next(),
+                "--local-channel" => settings
+                    .local_channel
+                    .routes
+                    .push(args.next().unwrap_or_default()),
+                "--local-channel-provider-key-file" => {
+                    settings
+                        .local_channel
+                        .key_files
+                        .push(args.next().unwrap_or_default());
+                }
                 "--independent-config" => {
                     let value = args.next().unwrap_or_default();
                     settings.independent_config = Some(if settings.independent_config.is_some() {
@@ -107,6 +123,140 @@ impl Settings {
     pub fn store_dir(&self) -> Option<&str> {
         self.positional.get(1).map(String::as_str)
     }
+
+    /// Validate the route and load its provider key before opening the store.
+    pub fn prepare_local_channel(&mut self, decls: &[AppDecl]) -> io::Result<()> {
+        self.local_channel.mount = self.read_local_channel(decls)?;
+        Ok(())
+    }
+
+    pub fn local_channel_mount(&self) -> Option<(&str, &str, [u8; 32])> {
+        self.local_channel.mount.as_ref().map(|mount| {
+            (
+                mount.share.as_str(),
+                mount.surface.as_str(),
+                mount.provider_key,
+            )
+        })
+    }
+
+    fn read_local_channel(&self, decls: &[AppDecl]) -> io::Result<Option<LocalChannelMount>> {
+        let Some((share, surface)) = self.local_channel.route()? else {
+            if !self.local_channel.key_files.is_empty() {
+                return Err(invalid_channel(
+                    "is required with --local-channel-provider-key-file",
+                ));
+            }
+            return Ok(None);
+        };
+        if !self.booted()
+            || self.profile.unwrap_or(Profile::Local) != Profile::Local
+            || self.independent_config.is_some()
+        {
+            return Err(invalid_channel("requires the booted local profile"));
+        }
+        if !self.peers.is_empty()
+            || !self.network.peers.is_empty()
+            || self.network.relays != Relays::Off
+            || self
+                .network
+                .bind
+                .iter()
+                .any(|address| !address.ip().is_loopback())
+        {
+            return Err(invalid_channel(
+                "requires loopback networking without peers or relays",
+            ));
+        }
+        let declared = decls
+            .iter()
+            .flat_map(|decl| &decl.workspaces)
+            .any(|workspace| workspace.share == share);
+        if share == HOME || !declared {
+            return Err(invalid_channel(
+                "requires a declared workspace from a loaded app",
+            ));
+        }
+        let [path] = self.local_channel.key_files.as_slice() else {
+            return Err(invalid_channel(
+                "requires exactly one --local-channel-provider-key-file",
+            ));
+        };
+        let mut bytes = Vec::new();
+        File::open(path)
+            .and_then(|file| file.take(33).read_to_end(&mut bytes))
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    "--local-channel provider key file could not be read",
+                )
+            })?;
+        let provider_key = bytes
+            .try_into()
+            .map_err(|_| invalid_channel("provider key file must contain exactly 32 bytes"))?;
+        Ok(Some(LocalChannelMount {
+            share: share.to_owned(),
+            surface: surface.to_owned(),
+            provider_key,
+        }))
+    }
+}
+
+/// Startup-only options for one transient local channel.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LocalChannelOptions {
+    routes: Vec<String>,
+    key_files: Vec<String>,
+    mount: Option<LocalChannelMount>,
+}
+
+impl LocalChannelOptions {
+    fn route(&self) -> io::Result<Option<(&str, &str)>> {
+        match self.routes.as_slice() {
+            [] => Ok(None),
+            [route] => match route.split_once('/') {
+                Some((share, surface))
+                    if valid_channel_part(share) && valid_channel_part(surface) =>
+                {
+                    Ok(Some((share, surface)))
+                }
+                _ => Err(invalid_channel("requires SHARE/SURFACE")),
+            },
+            _ => Err(invalid_channel("allows only one mount")),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct LocalChannelMount {
+    share: String,
+    surface: String,
+    provider_key: [u8; 32],
+}
+
+impl fmt::Debug for LocalChannelMount {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("LocalChannelMount")
+            .field("share", &self.share)
+            .field("surface", &self.surface)
+            .finish_non_exhaustive()
+    }
+}
+
+fn valid_channel_part(part: &str) -> bool {
+    !part.is_empty()
+        && part.len() <= 128
+        && part
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+}
+
+fn invalid_channel(reason: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("--local-channel {reason}"),
+    )
 }
 
 /// The configuration binding's port. Node-local (plan Step 4.5, the owner's

@@ -15,8 +15,9 @@
 //! before it, and a gap refusal past it is not placed either (F6).
 //! `subscribe_outcome` returns a subscribe's heads, or its refusal and reason
 //! (R5, R6). A zone the node refuses after its ack is reported to
-//! `on_zone_refused`, and is no longer `live` (F13). No node internals — the
-//! wire + tokio only.
+//! `on_zone_refused`, and is no longer `live` (F13). Transient channel frames
+//! travel through a single bounded receiver for the life of the connection.
+//! The implementation uses the wire codec and tokio.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -27,8 +28,10 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::task::JoinHandle;
 
 use glade_wire::cbor::{Cbor, DecodeError};
+use glade_wire::frame::frame_len;
 use glade_wire::generated::{
-    ErrorCode, ExchangeReq, ExchangeRes, FrameType, Hello, Ops, Subscribe,
+    ChannelClose, ChannelData, ChannelOpen, ErrorCode, ExchangeReq, ExchangeRes, FrameType, Hello,
+    Ops, Subscribe,
 };
 use glade_wire::{cbor, generated};
 
@@ -36,9 +39,11 @@ use crate::answers::{
     zone_of, Abandoned, Answered, Answers, OpOutcome, OpStatus, RefusedAfterAck, SubscribeOutcome,
     Subscribed, Subscribes, Zone, ZoneRefusal, WAITING_BOUND,
 };
-use crate::inbound::Inbound;
+use crate::inbound::{ChannelEvent, Inbound};
 use crate::session::{require_op, shape_of, Session};
 use crate::ws::{self, Msg, WsWriter};
+
+const CHANNEL_EVENT_CAPACITY: usize = 8;
 
 /// Who waits to hear what became of one sent op.
 type Waiter = oneshot::Sender<OpOutcome>;
@@ -103,6 +108,7 @@ struct Inner {
     ex_waiters: Mutex<HashMap<String, oneshot::Sender<ExchangeOutcome>>>,
     ops_senders: Mutex<Vec<mpsc::UnboundedSender<Vec<generated::Op>>>>,
     exreq_senders: Mutex<Vec<mpsc::UnboundedSender<ExchangeReq>>>,
+    channel_sender: Mutex<Option<mpsc::Sender<ChannelEvent>>>,
     drop_senders: Mutex<Vec<mpsc::UnboundedSender<()>>>,
     /// Sent ops by hash until their statuses come (R1), and the ops not placed
     /// (W5). Taken after `session` when both are held.
@@ -117,11 +123,15 @@ impl Inner {
     /// Decode + dispatch one inbound frame (the read loop's body): the whole
     /// frame is decoded before any state is touched, so a frame the codec
     /// refuses changes nothing but the subscribes it may have answered
-    /// (TautCheckedDecode.md CD-G4).
-    async fn dispatch(self: &Arc<Self>, bytes: &[u8]) {
+    /// (TautCheckedDecode.md CD-G4). Return false when delivery requires
+    /// ending the connection.
+    async fn dispatch(self: &Arc<Self>, bytes: &[u8]) -> bool {
         match Inbound::decode(bytes) {
             Ok(inbound) => self.take(inbound).await,
-            Err(why) => self.not_taken(why).await,
+            Err(why) => {
+                self.not_taken(why).await;
+                true
+            }
         }
     }
 
@@ -137,7 +147,7 @@ impl Inner {
     }
 
     /// One inbound frame, decoded whole.
-    async fn take(self: &Arc<Self>, inbound: Inbound) {
+    async fn take(self: &Arc<Self>, inbound: Inbound) -> bool {
         match inbound {
             Inbound::Ops(ops) => {
                 // The session folds every inbound op (so this client's own
@@ -150,7 +160,7 @@ impl Inner {
                     for waiter in self.subscribes.lock().await.failed(&ops) {
                         let _ = waiter.send(Err(io::Error::new(e.kind(), e.to_string())));
                     }
-                    return;
+                    return true;
                 }
                 self.ops_senders.lock().await.retain(|s| s.send(ops.clone()).is_ok());
                 let done = self.subscribes.lock().await.received(&ops);
@@ -177,12 +187,12 @@ impl Inner {
                 let refused = self.subscribes.lock().await.reason(&status);
                 if let Some(refused) = refused {
                     let _ = refused.waiter.send(Ok(refused.outcome));
-                    return;
+                    return true;
                 }
                 let after_ack = self.subscribes.lock().await.refused_after_ack(&status);
                 if !after_ack.zones.is_empty() {
                     self.zones_refused(after_ack).await;
-                    return;
+                    return true;
                 }
                 let answered = {
                     let mut session = self.session.lock().await;
@@ -209,8 +219,17 @@ impl Inner {
                     let _ = tx.send(ExchangeOutcome { ok: res.ok, payload: res.payload, error: res.error });
                 }
             }
-            Inbound::Ignored => {} // channel frames: ignored (echo/channel are P3)
+            Inbound::Channel(event) => {
+                return self
+                    .channel_sender
+                    .lock()
+                    .await
+                    .as_ref()
+                    .is_none_or(|sender| sender.try_send(event).is_ok());
+            }
+            Inbound::Ignored => {}
         }
+        true
     }
 
     /// `report`, then start the zone's resend timer while it has ops not
@@ -290,6 +309,7 @@ impl Inner {
     /// op's fate is unknown, and each waiting subscribe fails as `dropped()`,
     /// but for one already refused.
     async fn end_waiting(&self) {
+        self.channel_sender.lock().await.take();
         for answered in self.answers.lock().await.ended() {
             tell(answered);
         }
@@ -362,10 +382,9 @@ async fn resend_loop(inner: Weak<Inner>, zone: Zone, timer: u64) {
 }
 
 async fn read_loop(inner: Arc<Inner>, mut reader: ws::WsReader) {
-    loop {
-        match reader.read().await {
-            Ok(Msg::Binary(bytes)) => inner.dispatch(&bytes).await,
-            _ => break, // close or error
+    while let Ok(Msg::Binary(bytes)) = reader.read().await {
+        if !inner.dispatch(&bytes).await {
+            break;
         }
     }
     inner.on_connection_end().await;
@@ -393,6 +412,7 @@ impl GladeClient {
                 ex_waiters: Mutex::new(HashMap::new()),
                 ops_senders: Mutex::new(Vec::new()),
                 exreq_senders: Mutex::new(Vec::new()),
+                channel_sender: Mutex::new(None),
                 drop_senders: Mutex::new(Vec::new()),
                 answers: Mutex::new(Answers::new(WAITING_BOUND)),
                 refused_senders: Mutex::new(Vec::new()),
@@ -429,15 +449,17 @@ impl GladeClient {
 
     async fn establish(&self, host: &str, port: u16) -> io::Result<()> {
         let (reader, writer) = ws::connect(host, port).await?;
-        if let Some(old) = self.inner.read_task.lock().await.take() {
+        let mut read_task = self.inner.read_task.lock().await;
+        if let Some(old) = read_task.take() {
             old.abort();
+            let _ = old.await;
         }
         // R7: nothing sent before this connection is answered on it.
         *self.inner.writer.lock().await = None;
         self.inner.end_waiting().await;
+        self.inner.closing.store(false, Ordering::SeqCst);
         *self.inner.writer.lock().await = Some(writer);
-        let task = tokio::spawn(read_loop(self.inner.clone(), reader));
-        *self.inner.read_task.lock().await = Some(task);
+        *read_task = Some(tokio::spawn(read_loop(self.inner.clone(), reader)));
         Ok(())
     }
 
@@ -460,9 +482,11 @@ impl GladeClient {
 
     /// Subscribe to a zone-surface (share, glade_id, key), and return once its
     /// replay is in (R7). A subscribe to a DECLARED exchange surface registers
-    /// this session as THE provider (`exchange.rs::attach_provider`); a
-    /// value/log surface streams its ops back. Empty/absent key = commons. A
-    /// refused subscribe returns as an empty zone (R6).
+    /// this session as the provider. A configured local channel surface also
+    /// uses subscribe for supplier attachment. Register [`Self::on_channel`]
+    /// first when attaching that supplier. A value/log surface streams its
+    /// ops back. An empty or absent key selects the commons zone. A refused
+    /// subscribe returns as an empty zone (R6).
     pub async fn subscribe(&self, share: &str, glade_id: &str, key: Option<&[u8]>) -> io::Result<()> {
         self.subscribe_outcome(share, glade_id, key).await.map(|_| ())
     }
@@ -613,6 +637,55 @@ impl GladeClient {
         self.inner.send(frame(FrameType::ExchangeRes, res.to_cbor())).await
     }
 
+    /// Send a transient open frame. Success means the frame was written to
+    /// the connection. The application receives any answer through
+    /// [`Self::on_channel`].
+    pub async fn open_channel(&self, open: ChannelOpen) -> io::Result<()> {
+        self.send_channel_frame(FrameType::ChannelOpen, open.to_cbor())
+            .await
+    }
+
+    /// Send bytes on a transient channel identified by this endpoint's alias.
+    pub async fn send_channel_data(&self, data: ChannelData) -> io::Result<()> {
+        frame_len(data.data.len() as u64)?;
+        self.send_channel_frame(FrameType::ChannelData, data.to_cbor())
+            .await
+    }
+
+    /// Send a close frame for a transient channel.
+    pub async fn close_channel(&self, close: ChannelClose) -> io::Result<()> {
+        self.send_channel_frame(FrameType::ChannelClose, close.to_cbor())
+            .await
+    }
+
+    async fn send_channel_frame(&self, ty: FrameType, body: Cbor) -> io::Result<()> {
+        let bytes = frame(ty, body);
+        frame_len(bytes.len() as u64)?;
+        self.inner.send(bytes).await
+    }
+
+    /// Claim the ordered, bounded channel events for the current connection.
+    /// Register before opening a channel or subscribing as its supplier.
+    /// The receiver ends at disconnection, and reconnecting requires a fresh
+    /// receiver. A full or abandoned receiver ends the connection upon the
+    /// next undeliverable frame.
+    pub async fn on_channel(&self) -> io::Result<mpsc::Receiver<ChannelEvent>> {
+        let writer = self.inner.writer.lock().await;
+        if writer.is_none() {
+            return Err(not_connected());
+        }
+        let mut channel = self.inner.channel_sender.lock().await;
+        if channel.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the connection already has a channel receiver",
+            ));
+        }
+        let (sender, receiver) = mpsc::channel(CHANNEL_EVENT_CAPACITY);
+        *channel = Some(sender);
+        Ok(receiver)
+    }
+
     /// A fresh receiver for inbound ops (fan-out). Every subscribed surface's
     /// ops arrive here; a supplier filters by (share, glade_id, key).
     pub async fn on_ops(&self) -> mpsc::UnboundedReceiver<Vec<generated::Op>> {
@@ -654,9 +727,11 @@ impl GladeClient {
 
     /// Close deliberately — NOT a drop (no `on_drop`, no reattach).
     pub async fn close(&self) {
+        let mut read_task = self.inner.read_task.lock().await;
         self.inner.closing.store(true, Ordering::SeqCst);
-        if let Some(task) = self.inner.read_task.lock().await.take() {
+        if let Some(task) = read_task.take() {
             task.abort();
+            let _ = task.await;
         }
         *self.inner.writer.lock().await = None;
         self.inner.end_waiting().await;

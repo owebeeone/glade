@@ -191,7 +191,9 @@ const USAGE: &str = "usage: glade-node <port> <store_dir> (the legacy form requi
     store directory), or glade-node --profile local|peer|server [--name NAME] \
     [--operator OP] [--app FILE.glade]... [--config PATH] \
     [--peer ID[@IP:PORT|@RELAY-URL]]... [--enforce-client-grants] [--recovery-out PATH] \
-    [--lease-ms N] [port] [store_dir], or glade-node recovery --name NAME --out PATH, or \
+    [--lease-ms N] [--local-channel SHARE/SURFACE --local-channel-provider-key-file PATH] \
+    [port] [store_dir], or \
+    glade-node recovery --name NAME --out PATH, or \
     glade-node endpoint-id --name NAME, or glade-node node-id --name NAME, or \
     glade-node --independent-config <absolute-profile> [PORT] (disposable IC3 qualification only)";
 
@@ -339,49 +341,33 @@ async fn run(
     program: Option<PathBuf>,
     lease_flag: Option<String>,
 ) -> std::io::Result<()> {
-    let mut profile: Option<Profile> = None;
-    let mut name: Option<String> = None;
-    let mut operator: Option<String> = None;
-    let mut apps: Vec<String> = Vec::new();
-    let mut config: Option<String> = None;
-    let mut peers: Vec<String> = Vec::new();
-    let mut enforce_client_grants = false;
-    let mut recovery_out: Option<String> = None;
-    let mut positional: Vec<String> = Vec::new();
-
-    let mut args = args.into_iter();
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "--profile" => profile = args.next().and_then(|s| Profile::parse(&s)),
-            "--name" => name = args.next(),
-            "--operator" => operator = args.next(),
-            "--app" => apps.extend(args.next()),
-            "--config" => config = args.next(),
-            "--peer" => peers.extend(args.next()),
-            "--enforce-client-grants" => enforce_client_grants = true,
-            "--recovery-out" => recovery_out = args.next(),
-            _ => positional.push(a),
-        }
-    }
-    let port: u16 = positional.first().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let mut settings = Settings::from_args(args);
     let root = instance_root_from_env();
 
     // ---- sysdir boot is OPT-IN (GDL-036) ------------------------------------
     // Only an explicit --profile/--name boots the system-data instance; the
     // legacy positional form keeps its pre-seam contract exactly.
-    let booted = if profile.is_some() || name.is_some() {
+    let decls = if settings.booted() {
         // Every `--app` file is loaded, and two naming one app are refused,
         // before `boot` opens the instance (L1-14): a refused start writes
         // nothing.
-        let decls = glade_node::appdecl::load_all(&apps)?;
+        let decls = glade_node::appdecl::load_all(&settings.apps)?;
         // The network (plan Step 4.5): the file, then the flags, each checked
         // before the instance boots.
-        let network = netconf::load(config.as_deref(), &peers)?;
+        settings.network = netconf::load(settings.config.as_deref(), &settings.peers)?;
+        decls
+    } else {
+        Vec::new()
+    };
+    settings.prepare_local_channel(&decls)?;
+    let booted = if settings.booted() {
         // Then the leases (plan Step 4.6), `--lease-ms`'s or the defaults.
         let leases = leases_from(lease_flag.as_deref())?;
-        let profile = profile.unwrap_or(Profile::Local);
-        let recovery_out = recovery_out.as_deref().map(Path::new);
-        let (name, operator, lease_ms) = (name.as_deref(), operator.as_deref(), leases.lease_ms);
+        let profile = settings.profile.unwrap_or(Profile::Local);
+        let recovery_out = settings.recovery_out.as_deref().map(Path::new);
+        let name = settings.name.as_deref();
+        let operator = settings.operator.as_deref();
+        let lease_ms = leases.lease_ms;
         let mut node = boot(&root, profile, name, operator, recovery_out, lease_ms)?;
         println!("instance {}", node.dir.display());
         println!("node {}", node.node_id);
@@ -417,7 +403,7 @@ async fn run(
         // the fold (idempotent), then persisted like any other record write.
         let registrant = node.node_id.clone();
         let mut workspaces: Vec<(String, String)> = Vec::new();
-        for (path, decl) in apps.iter().zip(decls) {
+        for (path, decl) in settings.apps.iter().zip(decls) {
             // The non-fatal channel (R10(a)): the file loaded, so boot goes on;
             // each warning goes to stderr, path-prefixed as `load`'s errors are.
             for line in decl.warning_lines(path) {
@@ -429,7 +415,7 @@ async fn run(
             println!("app {} registered (+{} record(s), {} unchanged)", decl.app, reg.appended, reg.unchanged);
             workspaces.extend(decl.workspaces.iter().map(|w| (w.share.clone(), w.name.clone())));
         }
-        Some((node, workspaces, network, leases))
+        Some((node, workspaces, leases))
     } else {
         None
     };
@@ -439,8 +425,8 @@ async fn run(
     // under the instance's class-4 cache (rebuildable, never load-bearing for
     // system data). The legacy form requires it: without it the start is
     // refused here, having read and written nothing.
-    let dir = match (positional.get(1), &booted) {
-        (Some(dir), _) => dir.clone(),
+    let dir = match (settings.store_dir(), &booted) {
+        (Some(dir), _) => dir.to_owned(),
         (None, Some((node, ..))) => {
             let store = node.dir.join("cache").join("store");
             store.to_string_lossy().into_owned()
@@ -449,10 +435,13 @@ async fn run(
     };
 
     let server = Server::open(&dir)?;
+    if let Some((share, surface, key)) = settings.local_channel_mount() {
+        server.enable_local_channel(share.to_owned(), surface.to_owned(), key)?;
+    }
     if let Some(aside) = server.set_aside().await {
         println!("{aside}");
     }
-    if enforce_client_grants {
+    if settings.enforce_client_grants {
         server.enforce_client_grants();
         println!("{CLIENT_GRANTS_ENFORCED}");
     }
@@ -465,7 +454,8 @@ async fn run(
     // with the DIRECTORY identity, converge with each `--peer` target, then
     // start SERVING the declared workspaces: mint WorkspaceEntry + ServeClaim
     // and renew while serving (audit F1).
-    if let Some((node, workspaces, network, leases)) = booted {
+    if let Some((node, workspaces, leases)) = booted {
+        let network = &settings.network;
         let (identity, key) = (node.identity()?, node.endpoint_key());
         // Each checkpoint's line goes to stdout (plan Step 4.5c).
         server.adopt_boot_tuned(node, leases, noted).await?;
@@ -482,7 +472,7 @@ async fn run(
             first_word,
         };
         let carrier = IrohCarrier::new(Some(lent));
-        let line = carrier.bind_network(&network).await?;
+        let line = carrier.bind_network(network).await?;
         let peer = PeerPort::iroh(&carrier, identity, &key, Some(door));
         server.enable_mesh(peer).await?;
         println!("{line}");
@@ -503,7 +493,7 @@ async fn run(
         }
     }
 
-    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+    let listener = TcpListener::bind(("127.0.0.1", settings.port())).await?;
     let actual = listener.local_addr()?.port();
     println!("listening {actual}");
     std::io::stdout().flush().ok();
