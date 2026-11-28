@@ -1,0 +1,29 @@
+[project]
+name = "glade"
+branch = "main"
+remote = "origin"
+tag_prefix = "v"
+github_repo = "owebeeone/glade"
+
+# glade-node, glade-client and glade-wire are separate Cargo packages, each
+# with its own lockfile. gyldan-viewer and the Gyldan supplier build them from
+# a release tag; nothing is published to crates.io.
+[rust]
+manifests = ["node/Cargo.toml", "client-rs/Cargo.toml", "wire-rs/Cargo.toml"]
+
+[release]
+# The first runs update each lockfile for the new package versions; the exact
+# checks then require those lockfiles to be current.
+checks = [
+    ["cargo", "test", "--manifest-path", "wire-rs/Cargo.toml"],
+    ["cargo", "test", "--manifest-path", "client-rs/Cargo.toml"],
+    ["cargo", "test", "--manifest-path", "node/Cargo.toml"],
+]
+exact_checks = [
+    ["cargo", "test", "--locked", "--manifest-path", "wire-rs/Cargo.toml"],
+    ["cargo", "test", "--locked", "--manifest-path", "client-rs/Cargo.toml"],
+    ["cargo", "test", "--locked", "--manifest-path", "node/Cargo.toml"],
+]
+managed_files = ["wire-rs/Cargo.lock", "client-rs/Cargo.lock", "node/Cargo.lock"]
+commit_message = "chore(release): glade {version}"
+github_notes = "Glade {tag}. Source release; glade-node and the Rust client are built from this tag."
