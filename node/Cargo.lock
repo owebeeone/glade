@@ -899,7 +899,7 @@ version = "0.0.0"
 
 [[package]]
 name = "glade-node"
-version = "0.0.0"
+version = "0.0.1-alpha.1"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
@@ -933,7 +933,7 @@ version = "0.0.0"
 
 [[package]]
 name = "glade-wire"
-version = "0.0.0"
+version = "0.0.1-alpha.1"
 
 [[package]]
 name = "gloo-timers"
