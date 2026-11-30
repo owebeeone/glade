@@ -39,6 +39,35 @@ function frame(schema: SchemaIndex, tag: number, message: string, value: unknown
   return out;
 }
 
+const MAX_CHANNEL_FRAME_BYTES = 16 * 1024 * 1024;
+export interface ChannelRoute {
+  share: string;
+  gladeId: string;
+  channel: string;
+  key?: Uint8Array;
+}
+export type ChannelEvent =
+  | ({ type: "open" } & ChannelRoute)
+  | { type: "data"; channel: string; data: Uint8Array }
+  | { type: "close"; channel: string; reason?: string };
+
+function isChannelTag(tag: number): boolean {
+  return tag === TAG.ChannelOpen || tag === TAG.ChannelData || tag === TAG.ChannelClose;
+}
+
+function channelEvent(tag: number, value: Record<string, unknown>): ChannelEvent | undefined {
+  const { channel, share, glade_id: gladeId, key, data, reason } = value;
+  if (typeof channel !== "string") return;
+  if (tag === TAG.ChannelOpen && typeof share === "string" && typeof gladeId === "string"
+      && (key == null || key instanceof Uint8Array)) {
+    return { type: "open", share, gladeId, channel, ...(key != null && { key }) };
+  }
+  if (tag === TAG.ChannelData && data instanceof Uint8Array) return { type: "data", channel, data };
+  if (tag === TAG.ChannelClose && (reason == null || typeof reason === "string")) {
+    return { type: "close", channel, ...(reason != null && { reason }) };
+  }
+}
+
 /** Every op must be one this client carries, before any of them is sent. */
 function requireShippable(ops: Op[], operation: string): void {
   for (const op of ops) {
@@ -72,7 +101,8 @@ export class GladeClient {
   readonly session: Session;
   private schema: SchemaIndex;
   private ws: WebSocket | null = null;
-  private welcomeAcks: Array<() => void> = [];
+  private pendingConnect?: (error: Error) => void;
+  private welcomeAcks: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
 
   /** When set, inbound ops are handed here instead of applied to this client's
    *  own session — lets a grip-share binder own the session and folding. */
@@ -88,8 +118,8 @@ export class GladeClient {
   private opsListeners = new Set<(ops: Op[]) => void>();
   private exReqHandlers = new Set<(req: InboundExchangeReq) => void>();
   private dropHandlers = new Set<() => void>();
-  /** A caller-initiated `close()` must NOT look like a link drop (no reattach). */
-  private closing = false;
+  private channelListeners = new Set<(event: ChannelEvent) => void>();
+  private sessionEndListeners = new Set<() => void>();
 
   // The node answers every op this client sends (GladeSubstrateV1 §6, R1):
   // the ops wait here by hash, and refusals and unplaced ops are told.
@@ -108,20 +138,28 @@ export class GladeClient {
   }
 
   connect(url: string): Promise<void> {
+    if (this.ws) return Promise.reject(new Error("glade client: socket already active"));
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(url);
       ws.binaryType = "arraybuffer";
       this.ws = ws;
-      ws.onopen = () => resolve();
-      ws.onerror = () => reject(new Error("websocket error"));
-      ws.onmessage = (ev: MessageEvent) => this.onMessage(new Uint8Array(ev.data as ArrayBuffer));
+      this.pendingConnect = reject;
+      ws.onopen = () => {
+        if (this.ws !== ws) return;
+        this.pendingConnect = undefined;
+        resolve();
+      };
+      ws.onerror = () => {
+        if (this.ws === ws) this.pendingConnect?.(new Error("websocket error"));
+      };
+      ws.onmessage = (ev: MessageEvent) => {
+        if (this.ws === ws) this.onMessage(new Uint8Array(ev.data as ArrayBuffer));
+      };
       ws.onclose = () => {
-        if (this.ws === ws) {
-          this.ended();
-        }
-        // A link drop (node death, network loss) — fire drop listeners so a
-        // supplier reattaches. A deliberate `close()` is not a drop.
-        if (!this.closing) { for (const h of [...this.dropHandlers]) { h(); } }
+        if (this.ws !== ws) return;
+        this.ws = null;
+        this.ended();
+        for (const h of [...this.dropHandlers]) h();
       };
     });
   }
@@ -132,12 +170,16 @@ export class GladeClient {
     try {
       value = codec.decode(this.schema, MSG_BY_TAG[tag], bytes.slice(1)) as Record<string, unknown>;
     } catch (e) {
+      if (isChannelTag(tag)) return;
       // It may have been an ack, so no waiting subscribe can be matched to
       // its answer any more.
       this.notTaken(e);
       return;
     }
-    if (tag === TAG.Ops) {
+    if (isChannelTag(tag)) {
+      const event = channelEvent(tag, value);
+      if (event) for (const h of [...this.channelListeners]) h(event);
+    } else if (tag === TAG.Ops) {
       const ops = value.ops as Op[];
       // Reject the whole batch before session storage or consumer callbacks.
       try {
@@ -189,7 +231,7 @@ export class GladeClient {
         }
       }
     } else if (tag === TAG.Welcome) {
-      this.welcomeAcks.shift()?.();
+      this.welcomeAcks.shift()?.resolve();
     } else if (tag === TAG.ExchangeReq) {
       // Inbound directed request: this session is the attached provider. The
       // node already routed it here (it decodes-and-drops without a handler),
@@ -243,12 +285,12 @@ export class GladeClient {
           heads: [...zone.tips.values()].map(op => ({ origin: op.origin, seq: op.seq, hash: opHash(this.schema, op as never) })) });
       }
     }
-    return new Promise((resolve) => {
-      this.welcomeAcks.push(resolve);
+    return new Promise((resolve, reject) => {
       this.send(frame(this.schema, TAG.Hello, "Hello", {
         session: this.session.origin, protocol: 1,
         principal: principal ?? null, capability: null, heads,
       }));
+      this.welcomeAcks.push({ resolve, reject });
     });
   }
 
@@ -385,6 +427,39 @@ export class GladeClient {
     return () => this.dropHandlers.delete(handler);
   }
 
+  /** Observe transient frames in socket order. Opening sends a frame without
+   *  waiting for the provider's application acknowledgement. */
+  onChannel(listener: (event: ChannelEvent) => void): () => void {
+    this.channelListeners.add(listener);
+    return () => this.channelListeners.delete(listener);
+  }
+
+  /** Observe both deliberate close and socket loss. */
+  onSessionEnd(listener: () => void): () => void {
+    this.sessionEndListeners.add(listener);
+    return () => this.sessionEndListeners.delete(listener);
+  }
+
+  openChannel(route: ChannelRoute): void {
+    const { share, gladeId, channel, key } = route;
+    this.sendChannel(TAG.ChannelOpen, "ChannelOpen", { share, glade_id: gladeId, channel, key });
+  }
+
+  sendChannelData(channel: string, data: Uint8Array): void {
+    this.sendChannel(TAG.ChannelData, "ChannelData", { channel, data });
+  }
+
+  closeChannel(channel: string, reason?: string): void {
+    this.sendChannel(TAG.ChannelClose, "ChannelClose", { channel, reason });
+  }
+
+  private sendChannel(tag: number, message: string, value: unknown): void {
+    this.requireOpen();
+    const bytes = frame(this.schema, tag, message, value);
+    if (bytes.length > MAX_CHANNEL_FRAME_BYTES) throw new RangeError("Glade channel frame exceeds 16 MiB");
+    this.send(bytes);
+  }
+
   /** A directed request/response to a provider (e.g. the echo provider). */
   exchange(share: string, gladeId: string, payload: Uint8Array): Promise<{ ok: boolean; payload?: Uint8Array; error?: string }> {
     const corr = `c${++this.exCorr}`;
@@ -399,8 +474,10 @@ export class GladeClient {
   }
 
   close(): void {
-    this.closing = true;
-    this.ws?.close();
+    const ws = this.ws;
+    if (!ws) return;
+    this.ws = null;
+    try { ws.close(); } finally { this.ended(); }
   }
 
   private send(bytes: Uint8Array): void {
@@ -543,11 +620,16 @@ export class GladeClient {
    *  waiting subscribes fail, and no resend runs until a replay on a new one
    *  (W5). */
   private ended(): void {
+    const error = new Error("glade client: socket closed");
+    this.pendingConnect?.(error);
+    this.pendingConnect = undefined;
+    for (const ack of this.welcomeAcks.splice(0)) ack.reject(error);
     this.answers.ended();
     this.replays.ended();
     for (const t of this.resendTimers.values()) {
       clearTimeout(t);
     }
     this.resendTimers.clear();
+    for (const h of [...this.sessionEndListeners]) h();
   }
 }
